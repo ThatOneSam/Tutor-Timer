@@ -10,7 +10,7 @@ public class TutorTimerInfoBox extends InfoBox
 {
     private final TutorTimerPlugin plugin;
 
-    public TutorTimerInfoBox(BufferedImage image, @Nonnull TutorTimerPlugin plugin)
+    TutorTimerInfoBox(BufferedImage image, @Nonnull TutorTimerPlugin plugin)
     {
         super(image, plugin);
         this.plugin = plugin;
@@ -31,8 +31,8 @@ public class TutorTimerInfoBox extends InfoBox
     @Override
     public Color getTextColor()
     {
-        if (plugin.isReady()) return Color.GREEN;
-        if (plugin.isUnknown()) return Color.YELLOW;
+        if (plugin.getTimer().isReady()) return Color.GREEN;
+        if (plugin.getTimer().isUnknown()) return Color.YELLOW;
         return Color.WHITE;
     }
 }

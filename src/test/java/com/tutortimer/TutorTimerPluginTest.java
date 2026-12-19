@@ -1,11 +1,16 @@
 package com.tutortimer;
 
+import net.runelite.api.ChatMessageType;
+import net.runelite.api.Client;
+import net.runelite.api.events.ChatMessage;
+import net.runelite.api.events.GameTick;
+import net.runelite.client.Notifier;
 import net.runelite.client.RuneLite;
+import net.runelite.client.chat.ChatMessageManager;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.externalplugins.ExternalPluginManager;
-import net.runelite.client.plugins.Plugin;
-import net.runelite.api.ChatMessageType;
-import net.runelite.api.events.ChatMessage;
+import net.runelite.client.ui.overlay.infobox.InfoBoxManager;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
@@ -17,6 +22,19 @@ import static org.mockito.Mockito.*;
 
 public class TutorTimerPluginTest
 {
+    private static final String RUNE_CLAIM = "You already have a staff, but Captain Harlan gives you 40 mind runes and 40 air runes to go with it.";
+    private static final String ARROW_CLAIM = "You already have a shortbow, but Captain Harlan gives you 40 bronze arrows to go with it.";
+    private static final String CLAIM_KEY = "lastClaim_items";
+    private static final Duration EXPIRED = Duration.ofMinutes(31);
+
+    private final Client client = mock(Client.class);
+    private final ConfigManager cfg = mock(ConfigManager.class);
+    private final ChatMessageManager chat = mock(ChatMessageManager.class);
+    private final Notifier notifier = mock(Notifier.class);
+    private final InfoBoxManager boxes = mock(InfoBoxManager.class);
+    private final TutorTimerConfig config = mock(TutorTimerConfig.class, CALLS_REAL_METHODS);
+    private final TutorTimerPlugin plugin = new TutorTimerPlugin();
+
     @SuppressWarnings("unchecked")
     public static void main(String[] args) throws Exception
     {
@@ -24,350 +42,349 @@ public class TutorTimerPluginTest
         RuneLite.main(args);
     }
 
-    // --- Reflection helpers ---
-
-    private static void setField(Object obj, String name, Object value) throws Exception
+    @Before
+    public void injectMocks() throws Exception
     {
-        Field f = obj.getClass().getDeclaredField(name);
+        questStatus(2);
+        inject("client", client);
+        inject("configManager", cfg);
+        inject("chatMessageManager", chat);
+        inject("notifier", notifier);
+        inject("infoBoxManager", boxes);
+        inject("config", config);
+    }
+
+    private void inject(String name, Object value) throws Exception
+    {
+        Field f = TutorTimerPlugin.class.getDeclaredField(name);
         f.setAccessible(true);
-        f.set(obj, value);
+        f.set(plugin, value);
     }
 
-    private static Object getField(Object obj, String name) throws Exception
+    // What the game's quest status script returns: 2 is finished, 1 is not started, anything else is in progress.
+    private void questStatus(int status)
     {
-        Field f = obj.getClass().getDeclaredField(name);
-        f.setAccessible(true);
-        return f.get(obj);
+        when(client.getIntStack()).thenReturn(new int[]{status});
     }
 
-    // --- Basic sanity ---
+    private void say(ChatMessageType type, String message)
+    {
+        ChatMessage ev = mock(ChatMessage.class);
+        when(ev.getType()).thenReturn(type);
+        when(ev.getMessage()).thenReturn(message);
+        plugin.onChatMessage(ev);
+    }
+
+    private void refuse(String minutes)
+    {
+        say(ChatMessageType.DIALOG, "Captain Harlan|I've already given you some items recently. I only have so many available, "
+            + "so I can't go overboard. You'll have to come back in " + minutes + ".");
+    }
+
+    private void tick()
+    {
+        plugin.onGameTick(new GameTick());
+    }
+
+    private void saved(String key, Instant time)
+    {
+        when(cfg.getConfiguration("tutortimer", key)).thenReturn(String.valueOf(time.toEpochMilli()));
+    }
+
+    private static Instant ago(Duration d)
+    {
+        return Instant.now().minus(d);
+    }
+
+    private void assertClaimedAgo(Duration expected)
+    {
+        Duration actual = Duration.between(plugin.getTimer().getClaimedAt().get(), Instant.now());
+        assertTrue("claimed ago: " + actual, actual.minus(expected).abs().getSeconds() < 5);
+    }
+
+    // --- Claims ---
 
     @Test
-    public void pluginClassIsPresent()
+    public void claim_ofAnySetStartsTimer()
     {
-        assertNotNull(TutorTimerPlugin.class);
-    }
-
-    @Test
-    public void pluginImplementsRuneLitePlugin()
-    {
-        assertTrue(Plugin.class.isAssignableFrom(TutorTimerPlugin.class));
-    }
-
-    // --- Display logic (InfoBox public API) ---
-
-    @Test
-    public void getTimerText_unknownAndKnownOnCooldown() throws Exception
-    {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        assertEquals("?", plugin.getTimerText());
-
-        setField(plugin, "knownOnCooldown", true);
-        assertEquals("< 30m", plugin.getTimerText());
-    }
-
-    @Test
-    public void isReady_logic() throws Exception
-    {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        assertFalse(plugin.isReady());
-
-        setField(plugin, "lastClaimTime", java.util.Optional.of(Instant.now().minus(TutorTimerPlugin.COOLDOWN).minusSeconds(1)));
-        assertTrue(plugin.isReady());
-
-        setField(plugin, "lastClaimTime", java.util.Optional.of(Instant.now()));
-        assertFalse(plugin.isReady());
-    }
-
-    @Test
-    public void getTimerText_showsSecondsWhenConfigured() throws Exception
-    {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        setField(plugin, "config", new TutorTimerConfig()
+        for (String claim : new String[]{
+            RUNE_CLAIM,
+            ARROW_CLAIM,
+            "Captain Harlan gives you a staff, 40 mind runes and 40 air runes.",
+            "Captain Harlan gives you a shortbow and 40 bronze arrows.",
+            "Captain Harlan gives you a shortsword and a shield."})
         {
-            @Override
-            public boolean showSeconds()
-            {
-                return true;
-            }
-        });
-        setField(plugin, "lastClaimTime", java.util.Optional.of(Instant.now().minus(Duration.ofMinutes(29)).minusSeconds(30)));
-        assertTrue(plugin.getTimerText().matches("\\d+:\\d{2}"));
+            plugin.getTimer().start(ago(Duration.ofMinutes(20)));
+            say(ChatMessageType.MESBOX, claim);
+            assertClaimedAgo(Duration.ZERO);
+        }
+        verify(cfg, times(5)).setConfiguration(eq("tutortimer"), eq(CLAIM_KEY), anyString());
+    }
+
+    // Seen in game: runes, a refusal, then a first-time arrows claim four minutes into the wait.
+    @Test
+    public void claim_firstTimeBonusMidWaitRestartsTimer()
+    {
+        plugin.getTimer().start(ago(Duration.ofMinutes(4)));
+        refuse("26 minutes");
+        assertClaimedAgo(Duration.ofMinutes(4));
+
+        say(ChatMessageType.MESBOX, ARROW_CLAIM);
+        assertClaimedAgo(Duration.ZERO);
+
+        refuse("30 minutes");
+        assertClaimedAgo(Duration.ZERO);
     }
 
     @Test
-    public void getTooltipText_variousStates() throws Exception
+    public void claim_survivesLineBreaks()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        setField(plugin, "config", new TutorTimerConfig() { });
-
-        assertEquals("Tutor Timer - claim runes or arrows to start tracking", plugin.getTooltipText());
-
-        setField(plugin, "knownOnCooldown", true);
-        assertEquals("Tutor Timer - on cooldown, but unknown time remaining", plugin.getTooltipText());
-
-        setField(plugin, "lastClaimTime", java.util.Optional.of(Instant.now().minus(TutorTimerPlugin.COOLDOWN).minusSeconds(1)));
-        assertEquals("Tutor Timer - ready to claim!", plugin.getTooltipText());
-
-        setField(plugin, "lastClaimTime", java.util.Optional.of(Instant.now().minus(Duration.ofMinutes(29)).minusSeconds(30)));
-        String tooltip = plugin.getTooltipText();
-        assertTrue(tooltip.startsWith("Tutor Timer - "));
-        assertTrue(tooltip.endsWith(" remaining"));
-    }
-
-    // --- Chat message handling ---
-
-    @Test
-    public void onChatMessage_detectsMesboxClaim() throws Exception
-    {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        setField(plugin, "configManager", mock(ConfigManager.class));
-
-        ChatMessage ev = mock(ChatMessage.class);
-        when(ev.getType()).thenReturn(ChatMessageType.MESBOX);
-        when(ev.getMessage()).thenReturn("Mikasi gives you 30 mind runes and 30 air runes.");
-
-        plugin.onChatMessage(ev);
-
-        assertTrue((boolean) getField(plugin, "knownOnCooldown"));
-        assertTrue(((java.util.Optional<?>) getField(plugin, "lastClaimTime")).isPresent());
+        say(ChatMessageType.MESBOX, "You already have a staff, but Captain Harlan<br>gives you 40 mind<br>runes and 40 air runes to go with it.");
+        assertClaimedAgo(Duration.ZERO);
     }
 
     @Test
-    public void onChatMessage_introSetsKnownCooldown() throws Exception
+    public void unrelatedMessages_startNothing()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        ConfigManager cfg = mock(ConfigManager.class);
-        setField(plugin, "configManager", cfg);
+        say(ChatMessageType.MESBOX, "Captain Harlan gives you a Defence cape.");
+        say(ChatMessageType.PUBLICCHAT, RUNE_CLAIM);
+        say(ChatMessageType.DIALOG, "Captain Harlan|Hello again, adventurer, Is there anything I can do for you?");
+        assertTrue(plugin.getTimer().isUnknown());
+    }
 
-        ChatMessage ev = mock(ChatMessage.class);
-        when(ev.getType()).thenReturn(ChatMessageType.DIALOG);
-        when(ev.getMessage()).thenReturn(
-            "Ranged combat tutor|I work with the Magic tutor to give out consumable items.");
+    // --- Refusals ---
 
-        plugin.onChatMessage(ev);
-
-        assertNotNull(getField(plugin, "lastKnownCooldownTime"));
-        verify(cfg).setConfiguration(eq("tutortimer"), eq("lastKnownCooldown"), anyString());
+    @Test
+    public void refusal_startsUnknownTimer()
+    {
+        refuse("21 minutes");
+        assertClaimedAgo(Duration.ofMinutes(9));
+        verify(cfg).setConfiguration(eq("tutortimer"), eq(CLAIM_KEY), anyString());
     }
 
     @Test
-    public void onChatMessage_cooldownRejectionClearsStaleClaim() throws Exception
+    public void refusal_readsNumbersWrittenAsWords()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn("existing");
-        setField(plugin, "configManager", cfg);
-        setField(plugin, "lastClaimTime", java.util.Optional.of(Instant.now().minus(TutorTimerPlugin.COOLDOWN).minusSeconds(1)));
-
-        ChatMessage ev = mock(ChatMessage.class);
-        when(ev.getType()).thenReturn(ChatMessageType.GAMEMESSAGE);
-        when(ev.getMessage()).thenReturn("You can only get items every half an hour.");
-
-        plugin.onChatMessage(ev);
-
-        Object val1 = getField(plugin, "lastClaimTime");
-        assertFalse(((java.util.Optional<?>) val1).isPresent());
-        assertTrue((boolean) getField(plugin, "knownOnCooldown"));
+        refuse("nine minutes");
+        assertClaimedAgo(Duration.ofMinutes(21));
+        refuse("one minute");
+        assertClaimedAgo(Duration.ofMinutes(29));
     }
 
     @Test
-    public void onChatMessage_tutorIntroClearsStaleClaim() throws Exception
+    public void refusal_readsTheChatMenuWording()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn("existing");
-        setField(plugin, "configManager", cfg);
-        setField(plugin, "lastClaimTime", java.util.Optional.of(Instant.now().minus(TutorTimerPlugin.COOLDOWN).minusSeconds(1)));
-
-        ChatMessage ev = mock(ChatMessage.class);
-        when(ev.getType()).thenReturn(ChatMessageType.DIALOG);
-        when(ev.getMessage()).thenReturn("I work with the Magic tutor to give out items.");
-
-        plugin.onChatMessage(ev);
-
-        Object val2 = getField(plugin, "lastClaimTime");
-        assertFalse(((java.util.Optional<?>) val2).isPresent());
-        assertTrue((boolean) getField(plugin, "knownOnCooldown"));
-    }
-
-    // --- Config persistence ---
-
-    @Test
-    public void loadLastClaimTime_readsSavedValue() throws Exception
-    {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        long epoch = Instant.now().minus(Duration.ofMinutes(10)).toEpochMilli();
-
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(String.valueOf(epoch));
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastShutdown")).thenReturn(null);
-        setField(plugin, "configManager", cfg);
-
-        plugin.loadLastClaimTime();
-
-        Object val = getField(plugin, "lastClaimTime");
-        assertEquals(Instant.ofEpochMilli(epoch), ((java.util.Optional<?>) val).get());
+        say(ChatMessageType.DIALOG, "Captain Harlan|I do have quite a few spare things, but I've already given you some recently. "
+            + "I only have so many available, so I can't go overboard. You'll have to come back in 25 minutes.");
+        assertClaimedAgo(Duration.ofMinutes(5));
     }
 
     @Test
-    public void loadLastClaimTime_knownCooldownPersisted() throws Exception
+    public void refusal_keepsMorePreciseTimer()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        long epoch = Instant.now().minus(Duration.ofMinutes(10)).toEpochMilli();
-
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(String.valueOf(epoch));
-        setField(plugin, "configManager", cfg);
-
-        plugin.loadLastClaimTime();
-
-        assertTrue((boolean) getField(plugin, "knownOnCooldown"));
+        Instant claim = ago(Duration.ofMinutes(17).plusSeconds(30));
+        plugin.getTimer().start(claim);
+        refuse("13 minutes");
+        assertEquals(claim, plugin.getTimer().getClaimedAt().get());
+        verify(cfg, never()).setConfiguration(anyString(), anyString(), anyString());
     }
 
     @Test
-    public void loadLastClaimTime_expiredKnownCooldownIgnored() throws Exception
+    public void refusal_correctsWrongTimer()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        long epoch = Instant.now().minus(Duration.ofMinutes(31)).toEpochMilli();
-
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(String.valueOf(epoch));
-        setField(plugin, "configManager", cfg);
-
-        plugin.loadLastClaimTime();
-
-        assertFalse((boolean) getField(plugin, "knownOnCooldown"));
+        plugin.getTimer().start(ago(Duration.ofMinutes(20)));
+        refuse("26 minutes");
+        assertClaimedAgo(Duration.ofMinutes(4));
     }
 
     @Test
-    public void loadLastClaimTime_clearsStaleClaimFromShutdown() throws Exception
+    public void refusal_whenReadyRestartsTimer()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        long now = System.currentTimeMillis();
-        long claim = now - Duration.ofMinutes(10).toMillis();
-        long shutdown = now - Duration.ofMinutes(5).toMillis();
+        plugin.getTimer().start(ago(EXPIRED));
+        assertTrue(plugin.getTimer().isReady());
+        refuse("one minute");
+        assertFalse(plugin.getTimer().isReady());
+        assertClaimedAgo(Duration.ofMinutes(29));
+    }
 
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(String.valueOf(claim));
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastShutdown")).thenReturn(String.valueOf(shutdown));
-        setField(plugin, "configManager", cfg);
+    // --- Display ---
 
-        plugin.loadLastClaimTime();
-
-        Object val = getField(plugin, "lastClaimTime");
-        assertFalse("stale claim should be cleared", ((java.util.Optional<?>) val).isPresent());
+    @Test
+    public void readyAt_roundsUpToNextWholeMinute()
+    {
+        Instant ready = Instant.parse("2026-10-08T02:35:00Z");
+        assertEquals(ready, ClaimTimer.readyAt(Instant.parse("2026-10-08T02:04:00Z")));
+        assertEquals(ready, ClaimTimer.readyAt(Instant.parse("2026-10-08T02:04:05Z")));
+        assertEquals(ready, ClaimTimer.readyAt(Instant.parse("2026-10-08T02:04:59.999Z")));
     }
 
     @Test
-    public void loadLastClaimTime_doesNotClearClaimWhenShutdownOutsideWindow() throws Exception
+    public void text_followsTimerState()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        long now = System.currentTimeMillis();
-        long claim = now - Duration.ofMinutes(10).toMillis();
-        // shutdown either before the claim or after expiry
-        long shutdown = now - Duration.ofMinutes(40).toMillis();
-
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(String.valueOf(claim));
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastShutdown")).thenReturn(String.valueOf(shutdown));
-        setField(plugin, "configManager", cfg);
-
-        plugin.loadLastClaimTime();
-
-        Object val = getField(plugin, "lastClaimTime");
-        assertTrue("claim should survive when shutdown outside cooldown", ((java.util.Optional<?>) val).isPresent());
+        ClaimTimer timer = new ClaimTimer();
+        assertEquals("?", timer.getText(true));
+        timer.start(ago(Duration.ofMinutes(20)));
+        assertTrue(timer.getText(true).matches("1[01]:\\d{2}"));
+        assertTrue(timer.getText(false).matches("1[01]m"));
+        timer.start(ago(EXPIRED));
+        assertEquals("Ready!", timer.getText(true));
     }
 
     @Test
-    public void loadLastClaimTime_keepsClaimWhenNoShutdownKey() throws Exception
+    public void tooltip_followsTimerState()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        long now = System.currentTimeMillis();
-        long claim = now - Duration.ofMinutes(10).toMillis();
-
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(String.valueOf(claim));
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastShutdown")).thenReturn(null);
-        setField(plugin, "configManager", cfg);
-
-        plugin.loadLastClaimTime();
-
-        Object val = getField(plugin, "lastClaimTime");
-        assertTrue("claim should remain when shutdown key absent", ((java.util.Optional<?>) val).isPresent());
+        plugin.getTimer().start(ago(Duration.ofMinutes(20)));
+        assertTrue(plugin.getTooltipText().matches("Captain Harlan - 1[01]:\\d{2} remaining"));
+        plugin.getTimer().start(ago(EXPIRED));
+        assertEquals("Captain Harlan - Ready to claim!", plugin.getTooltipText());
     }
 
     @Test
-    public void loadLastClaimTime_handlesMalformedShutdown() throws Exception
+    public void tooltip_mentionsQuestOnlyUntilItIsFinished()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        long now = System.currentTimeMillis();
-        long claim = now - Duration.ofMinutes(10).toMillis();
+        for (int unfinished : new int[]{0, 1})
+        {
+            questStatus(unfinished);
+            tick();
+            assertEquals("Complete the quest Mudfoot's Big Adventure to claim free items from Captain Harlan",
+                plugin.getTooltipText());
+        }
 
-        ConfigManager cfg = mock(ConfigManager.class);
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(String.valueOf(claim));
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastShutdown")).thenReturn("not-a-number");
-        setField(plugin, "configManager", cfg);
-
-        plugin.loadLastClaimTime();
-
-        Object val = getField(plugin, "lastClaimTime");
-        assertTrue("claim should survive when shutdown value malformed", ((java.util.Optional<?>) val).isPresent());
-        // log warning is emitted, but not asserted here
+        questStatus(2);
+        tick();
+        assertEquals("Captain Harlan - Claim free items to start tracking", plugin.getTooltipText());
     }
 
-    // --- Startup resilience ---
-
     @Test
-    public void shutDown_recordsShutdownTime() throws Exception
+    public void infoBox_addedOnceAndFollowsSettings()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        ConfigManager cfg = mock(ConfigManager.class);
-        setField(plugin, "configManager", cfg);
+        tick();
+        tick();
+        verify(boxes, times(1)).addInfoBox(any());
 
-        plugin.shutDown();
+        when(config.showWhenReady()).thenReturn(true);
+        tick();
+        tick();
+        verify(boxes, times(1)).removeInfoBox(any());
 
-        verify(cfg).setConfiguration(eq("tutortimer"), eq("lastShutdown"), anyString());
+        plugin.getTimer().start(ago(EXPIRED));
+        tick();
+        verify(boxes, times(2)).addInfoBox(any());
+
+        when(config.showInfoBox()).thenReturn(false);
+        tick();
+        verify(boxes, times(2)).removeInfoBox(any());
     }
 
+    @Test
+    public void notification_sentOncePerCooldown()
+    {
+        when(config.notifyOnReady()).thenReturn(true);
+        plugin.getTimer().start(ago(EXPIRED));
+        tick();
+        tick();
+        verify(notifier, times(1)).notify("Your free items from Captain Harlan are ready to claim!");
+    }
+
+    // --- Saved state ---
 
     @Test
-    public void startUp_survivesConfigExceptions() throws Exception
+    public void load_restoresTimer()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
-        ConfigManager cfg = mock(ConfigManager.class);
+        saved(CLAIM_KEY, ago(Duration.ofMinutes(10)));
+        plugin.loadClaim();
+        assertClaimedAgo(Duration.ofMinutes(10));
+    }
 
-        // make getConfiguration return some values so that loadLastClaimTime
-        // performs a clear and triggers our mocked NPE above
-        when(cfg.getConfiguration("tutortimer", "lastShutdown")).thenReturn("123");
-        when(cfg.getConfiguration("tutortimer", "lastClaim")).thenReturn(null);
-        when(cfg.getConfiguration("tutortimer", "lastKnownCooldown")).thenReturn(null);
+    @Test
+    public void load_expiredTimerIsReadyButDoesNotNotify()
+    {
+        when(config.notifyOnReady()).thenReturn(true);
+        saved(CLAIM_KEY, ago(EXPIRED));
+        plugin.loadClaim();
+        tick();
+        assertTrue(plugin.getTimer().isReady());
+        verify(notifier, never()).notify(anyString());
+    }
 
+    @Test
+    public void load_dropsClaimWhenPluginWasSwitchedOffMidCooldown()
+    {
+        saved(CLAIM_KEY, ago(Duration.ofMinutes(10)));
+        saved("lastShutdown", ago(Duration.ofMinutes(5)));
+        plugin.loadClaim();
+        assertTrue(plugin.getTimer().isUnknown());
+        verify(cfg).unsetConfiguration("tutortimer", CLAIM_KEY);
+    }
+
+    @Test
+    public void load_ignoresMalformedValues()
+    {
+        when(cfg.getConfiguration("tutortimer", CLAIM_KEY)).thenReturn("nope");
+        when(cfg.getConfiguration("tutortimer", "lastShutdown")).thenReturn("nope");
+        plugin.loadClaim();
+        assertTrue(plugin.getTimer().isUnknown());
+    }
+
+    @Test
+    public void load_removesOldTutorTimer()
+    {
+        saved("lastClaim", ago(Duration.ofMinutes(5)));
+        plugin.loadClaim();
+        assertTrue(plugin.getTimer().isUnknown());
+        verify(cfg).unsetConfiguration("tutortimer", "lastClaim");
+    }
+
+    @Test
+    public void startUp_survivesConfigExceptions()
+    {
         doThrow(new NullPointerException("value is marked non-null but is null"))
-            .when(cfg).unsetConfiguration("tutortimer", "lastShutdown");
-
-        setField(plugin, "configManager", cfg);
-
-        // should not propagate despite the exception bubbling out of the mock
+            .when(cfg).unsetConfiguration(anyString(), anyString());
+        when(cfg.getConfiguration("tutortimer", "lastClaim_items"))
+            .thenReturn(String.valueOf(Instant.now().toEpochMilli()));
         plugin.startUp();
-        assertNotNull(plugin);
+        assertFalse("the saved claim is still tracked", plugin.getTimer().isUnknown());
     }
 
     @Test
-    public void startUp_doesNotThrowOnNullDependencies()
+    public void shutDown_recordsShutdownTimeAndRemovesBox()
     {
-        TutorTimerPlugin plugin = new TutorTimerPlugin();
+        tick();
+        plugin.shutDown();
+        verify(cfg).setConfiguration(eq("tutortimer"), eq("lastShutdown"), anyString());
+        verify(boxes).removeInfoBox(any());
+    }
+
+    // --- Update notice ---
+
+    private void assertNotices(int expected)
+    {
         plugin.startUp();
-        assertNotNull(plugin);
+        tick();
+        tick();
+        verify(chat, times(expected)).queue(any());
+    }
+
+    @Test
+    public void notice_shownOnceToExistingUsers()
+    {
+        saved("lastClaim", ago(Duration.ofDays(60)));
+        assertNotices(1);
+        verify(cfg).setConfiguration("tutortimer", "lastNotice", "2.0.0");
+    }
+
+    @Test
+    public void notice_notShownToNewUsers()
+    {
+        assertNotices(0);
+        verify(cfg).setConfiguration("tutortimer", "lastNotice", "2.0.0");
+    }
+
+    @Test
+    public void notice_notShownAgain()
+    {
+        saved("lastClaim", ago(Duration.ofDays(60)));
+        when(cfg.getConfiguration("tutortimer", "lastNotice")).thenReturn("2.0.0");
+        assertNotices(0);
     }
 }
-
-
-
