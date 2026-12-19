@@ -1,46 +1,46 @@
 # Tutor Timer
 
-Version: 1.2.4
+Version: 2.0.0
 
 [![Build](https://github.com/ThatOneSam/Tutor-Timer/actions/workflows/build.yml/badge.svg)](https://github.com/ThatOneSam/Tutor-Timer/actions/workflows/build.yml)
 
-A [RuneLite](https://runelite.net/) plugin that tracks the 30‑minute cooldown for
-claiming free runes and training arrows from the combat tutors in Lumbridge.
+A [RuneLite](https://runelite.net/) plugin that tracks the 30-minute cooldown for
+claiming free runes and arrows from Captain Harlan in Lumbridge.
 
 ---
 
 ## How It Works
 
-Every 30 minutes you can visit the **Magic Combat Tutor** to get 30 air runes and
-30 mind runes. Or you can go to the **Ranged Combat Tutor** for 25 training
-arrows. The two tutors share the same 30‑minute cooldown; claiming from either
-one starts the timer for both.
+Captain Harlan replaced the separate combat tutors on 3 November 2026. You can
+find him next to the Lumbridge general store. Every 30 minutes he gives you one of:
 
-This plugin listens for the claim and starts a countdown so you know exactly
-when to come back. The timer shows up as an info box with a mind‑rune icon.
+- **Runes**: 40 air runes and 40 mind runes, plus a staff if you have none
+- **Arrows**: 40 bronze arrows, plus a shortbow if you have none
+- **Sword and shield**
+
+All of them share one cooldown, so there is one info box. The plugin listens for
+the claim and starts the countdown. The first time you claim a set, Captain Harlan
+may give it to you while you are still waiting. The countdown then starts again.
+
+**Quest needed:** Captain Harlan has no claim option until you progress through
+*Mudfoot's Big Adventure*.
 
 ### Timer States
 
-- **?** – Plugin hasn’t seen you claim yet – claim once to start tracking
-- **< 30m** – Plugin detected that you spoke to a tutor but either didn’t
-  actually receive the items or were told you must wait; the exact remaining
-  time is unknown but is guaranteed to be less than half an hour. This state
-  persists across restarts until the cooldown expires or you make a successful
-  claim.
-- **12:34** – Time remaining until you can claim again (known from a previous
-  successful claim).
+- **?** – No claim seen yet. Claim once to start tracking.
+- **12:34** – Time remaining until you can claim again. The game counts whole
+  minutes, so a new timer starts between 30 and 31 minutes.
 - **Ready!** – Go grab your free stuff!
 
-> _Note:_ the **< 30m** indicator only appears when the plugin observes the tutor chat messages but doesn’t see the “gives you” text. In-game this happens if you open the dialogue and then close it without getting runes/arrows, or if the tutor replies a message that includes the phrase “every half an hour”. The plugin will still know you triggered a cooldown even though it doesn’t know the exact start time.
+> _Note:_ if you ask too early, Captain Harlan says how many minutes are left. The plugin uses that to start or correct the timer.
 
 ---
 
 ## Settings
 
-- **Show info box only when ready**: when enabled, the info box is hidden until the cooldown expires and the timer shows **Ready!**
 - **Show info box**: master switch for displaying the info box
-- **Notify when ready**: send a desktop notification when the cooldown
-  expires
+- **Show info box only when ready**: hide the info box until the timer shows **Ready!**
+- **Notify when ready**: send a notification when the cooldown expires
 - **Show seconds**: toggle seconds in the countdown display
 
 ---

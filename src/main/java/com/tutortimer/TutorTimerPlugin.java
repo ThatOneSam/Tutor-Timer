@@ -1,21 +1,29 @@
 package com.tutortimer;
 
 import net.runelite.api.ChatMessageType;
+import net.runelite.api.Client;
+import net.runelite.api.Quest;
+import net.runelite.api.QuestState;
 import net.runelite.api.events.ChatMessage;
 import net.runelite.api.events.GameTick;
 import net.runelite.client.Notifier;
+import net.runelite.client.chat.ChatMessageBuilder;
+import net.runelite.client.chat.ChatMessageManager;
+import net.runelite.client.chat.QueuedMessage;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
-import net.runelite.client.events.ConfigChanged;
-import net.runelite.client.game.ItemManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.overlay.infobox.InfoBoxManager;
+import net.runelite.client.util.ImageUtil;
 
 import javax.inject.Inject;
-import java.awt.image.BufferedImage;
-import java.time.Duration;
+import java.awt.Color;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -24,22 +32,30 @@ import com.google.inject.Provides;
 @Slf4j
 @PluginDescriptor(
     name = "Tutor Timer",
-    description = "Tracks the 30-minute cooldown for claiming free runes and training arrows from the Lumbridge combat tutors.",
-    tags = {"magic", "ranged", "tutor", "runes", "arrows", "timer", "cooldown", "combat", "free", "lumbridge"}
+    description = "Tracks the 30-minute cooldown for claiming free weapons, runes and arrows from Captain Harlan, who replaced the Lumbridge combat tutors.",
+    tags = {"magic", "ranged", "tutor", "runes", "arrows", "timer", "cooldown", "combat", "free", "lumbridge", "harlan",
+        "captain", "mudfoot", "claim", "weapons", "equipment", "melee", "sword", "shield", "bow", "staff"}
 )
 public class TutorTimerPlugin extends Plugin
 {
-    static final Duration COOLDOWN = Duration.ofMinutes(30);
     private static final String CONFIG_GROUP = "tutortimer";
-    private static final String LAST_CLAIM_KEY = "lastClaim";
-    private static final String LAST_KNOWN_COOLDOWN_KEY = "lastKnownCooldown";
+    private static final String CLAIM_KEY = "lastClaim_items";
     private static final String LAST_SHUTDOWN_KEY = "lastShutdown";
+    // Written by versions before 2.0.0, for the tutors that Harlan replaced.
+    private static final List<String> LEGACY_KEYS = List.of("lastClaim", "lastKnownCooldown");
 
-    private static final String MIKASI_GIVES = "Mikasi gives you";
-    private static final String NEMARTI_GIVES = "Nemarti gives you";
-    private static final String COOLDOWN_REJECT = "every half an hour";
+    private static final String NOTICE_KEY = "lastNotice";
+    private static final String NOTICE_ID = "2.0.0";
+    static final String NOTICE_TEXT = "Tutor Timer has been updated: it now tracks free runes and arrows from "
+        + "Captain Harlan, who replaced the Lumbridge combat tutors.";
 
-    private static final long KNOWN_COOLDOWN_CHECK_INTERVAL_MS = 60_000L;
+    // Every set shares one wait. Harlan also sells Defence capes, which do not start it.
+    private static final Pattern CLAIM = Pattern.compile("Captain Harlan gives you (?!.*\\bcape\\b)");
+    // Harlan says "13 minutes" but "nine minutes": numbers below ten are words.
+    private static final List<String> NUMBER_WORDS =
+        List.of("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine");
+    private static final Pattern REFUSAL = Pattern.compile(
+        "already given you some .*come back in (\\d{1,2}|" + String.join("|", NUMBER_WORDS) + ") minute");
 
     @Provides
     TutorTimerConfig provideConfig(ConfigManager configManager)
@@ -47,27 +63,25 @@ public class TutorTimerPlugin extends Plugin
         return configManager.getConfig(TutorTimerConfig.class);
     }
 
+    @Inject private Client client;
     @Inject private ConfigManager configManager;
     @Inject private InfoBoxManager infoBoxManager;
-    @Inject private ItemManager itemManager;
     @Inject private Notifier notifier;
     @Inject private TutorTimerConfig config;
+    @Inject private ChatMessageManager chatMessageManager;
 
-    // use Optionals rather than nullable fields; avoids any risk of NPEs
-    private java.util.Optional<Instant> lastClaimTime = java.util.Optional.empty();
-    private java.util.Optional<Instant> lastKnownCooldownTime = java.util.Optional.empty();
-    private boolean knownOnCooldown;
-    private boolean notifiedReady;
+    private final ClaimTimer timer = new ClaimTimer();
     private TutorTimerInfoBox infoBox;
-    private long lastKnownCooldownExpiryCheck;
+    private boolean noticePending;
+    private boolean questNeeded;
 
     @Override
     protected void startUp()
     {
         try
         {
-            loadLastClaimTime();
-            addInfoBox();
+            checkNotice();
+            loadClaim();
         }
         catch (Exception ex)
         {
@@ -90,120 +104,70 @@ public class TutorTimerPlugin extends Plugin
         }
     }
 
+    // --- Saved state ---
 
-    // Load persisted state from config. Package-private for tests.
-    void loadLastClaimTime()
+    // Only people who used an older version need the notice. Must run before the old keys are cleaned up.
+    void checkNotice()
     {
-        if (configManager == null) return;
+        if (NOTICE_ID.equals(configManager.getConfiguration(CONFIG_GROUP, NOTICE_KEY))) return;
 
-        loadLastClaimTimeFromConfig();
-        loadLastKnownCooldownFromConfig();
-        detectStaleClaim();
-        if (configManager != null)
+        noticePending = LEGACY_KEYS.stream().anyMatch(k -> configManager.getConfiguration(CONFIG_GROUP, k) != null)
+            || configManager.getConfiguration(CONFIG_GROUP, LAST_SHUTDOWN_KEY) != null;
+        if (!noticePending)
         {
-            configManager.unsetConfiguration(CONFIG_GROUP, LAST_SHUTDOWN_KEY);
+            configManager.setConfiguration(CONFIG_GROUP, NOTICE_KEY, NOTICE_ID);
         }
     }
 
-    private void loadLastClaimTimeFromConfig()
+    // Game ticks only happen while logged in, so the chat box is there to show the message.
+    void showPendingNotice()
     {
-        String saved = configManager.getConfiguration(CONFIG_GROUP, LAST_CLAIM_KEY);
-        if (saved != null)
-        {
-            try { lastClaimTime = java.util.Optional.of(Instant.ofEpochMilli(Long.parseLong(saved))); }
-            catch (NumberFormatException e) { lastClaimTime = java.util.Optional.empty(); }
-        }
+        if (!noticePending) return;
+
+        noticePending = false;
+        chatMessageManager.queue(QueuedMessage.builder()
+            .type(ChatMessageType.CONSOLE)
+            .runeLiteFormattedMessage(new ChatMessageBuilder().append(Color.RED, NOTICE_TEXT).build())
+            .build());
+        configManager.setConfiguration(CONFIG_GROUP, NOTICE_KEY, NOTICE_ID);
     }
 
-    private void loadLastKnownCooldownFromConfig()
+    void loadClaim()
     {
-        String savedKnown = configManager.getConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY);
-        if (savedKnown != null)
+        Optional<Instant> shutdown = readInstant(LAST_SHUTDOWN_KEY);
+        readInstant(CLAIM_KEY).ifPresent(claim ->
         {
-            try
-            {
-                lastKnownCooldownTime = java.util.Optional.of(Instant.ofEpochMilli(Long.parseLong(savedKnown)));
-                if (lastClaimTime.isEmpty() && isKnownCooldownActive())
-                {
-                    knownOnCooldown = true;
-                }
-                else if (!isKnownCooldownActive())
-                {
-                    lastKnownCooldownTime = java.util.Optional.empty();
-                    if (configManager != null)
-                    {
-                        configManager.unsetConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY);
-                    }
-                }
-            }
-            catch (NumberFormatException e) { lastKnownCooldownTime = java.util.Optional.empty(); }
-        }
+            // The plugin was switched off mid-cooldown, so it may have missed a newer claim (issue #2).
+            boolean stale = shutdown
+                .filter(s -> s.isAfter(claim) && s.isBefore(ClaimTimer.readyAt(claim)))
+                .isPresent();
+            if (stale) configManager.unsetConfiguration(CONFIG_GROUP, CLAIM_KEY);
+            else timer.restore(claim);
+        });
+
+        LEGACY_KEYS.forEach(k -> configManager.unsetConfiguration(CONFIG_GROUP, k));
+        configManager.unsetConfiguration(CONFIG_GROUP, LAST_SHUTDOWN_KEY);
     }
 
-    private void detectStaleClaim()
+    private Optional<Instant> readInstant(String key)
     {
-        String savedShutdown = configManager.getConfiguration(CONFIG_GROUP, LAST_SHUTDOWN_KEY);
-        if (savedShutdown != null && lastClaimTime.isPresent())
-        {
-            try
-            {
-                Instant shutdown = Instant.ofEpochMilli(Long.parseLong(savedShutdown));
-                Instant expire = lastClaimTime.get().plus(COOLDOWN);
-                if (shutdown.isAfter(lastClaimTime.get()) && shutdown.isBefore(expire))
-                {
-                    lastClaimTime = java.util.Optional.empty();
-                    knownOnCooldown = false;
-                    lastKnownCooldownTime = java.util.Optional.empty();
-                    if (configManager != null)
-                    {
-                        configManager.unsetConfiguration(CONFIG_GROUP, LAST_CLAIM_KEY);
-                        configManager.unsetConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY);
-                    }
-                }
-            }
-            catch (NumberFormatException e)
-            {
-                log.warn(
-                    "Malformed timestamp '{}' for key '{}' in config group '{}' while detecting stale claim. "
-                        + "The malformed value will be ignored and the plugin will fall back to normal behavior; "
-                        + "you may need to clear the Tutor Timer plugin configuration if this warning persists.",
-                    savedShutdown, LAST_SHUTDOWN_KEY, CONFIG_GROUP, e
-                );
-            }
-        }
-    }
-
-    private void saveLastClaimTime()
-    {
-        if (lastClaimTime.isPresent())
-        {
-            configManager.setConfiguration(CONFIG_GROUP, LAST_CLAIM_KEY,
-                String.valueOf(lastClaimTime.get().toEpochMilli()));
-        }
-    }
-
-    private void addInfoBox()
-    {
+        String saved = configManager.getConfiguration(CONFIG_GROUP, key);
+        if (saved == null) return Optional.empty();
         try
         {
-            removeInfoBox();
-            BufferedImage icon = itemManager.getImage(558);
-            infoBox = new TutorTimerInfoBox(icon, this);
-            infoBoxManager.addInfoBox(infoBox);
+            return Optional.of(Instant.ofEpochMilli(Long.parseLong(saved)));
         }
-        catch (Exception ex)
+        catch (NumberFormatException e)
         {
-            log.error("Unable to create info box", ex);
+            log.warn("Ignoring malformed timestamp '{}' for key '{}'", saved, key);
+            return Optional.empty();
         }
     }
 
-    private void removeInfoBox()
+    private void saveClaim()
     {
-        if (infoBox != null)
-        {
-            infoBoxManager.removeInfoBox(infoBox);
-            infoBox = null;
-        }
+        timer.getClaimedAt().ifPresent(claim -> configManager.setConfiguration(
+            CONFIG_GROUP, CLAIM_KEY, String.valueOf(claim.toEpochMilli())));
     }
 
     // --- Event handlers ---
@@ -212,161 +176,80 @@ public class TutorTimerPlugin extends Plugin
     public void onChatMessage(ChatMessage event)
     {
         ChatMessageType type = event.getType();
-        if (type != ChatMessageType.DIALOG
-            && type != ChatMessageType.GAMEMESSAGE
+        if (type != ChatMessageType.DIALOG && type != ChatMessageType.MESBOX) return;
 
-            && type != ChatMessageType.MESBOX) return;
+        String msg = normalize(event.getMessage());
+        Matcher refusal = REFUSAL.matcher(msg);
 
-        String msg = event.getMessage();
-
-        if (msg.contains(MIKASI_GIVES) || msg.contains(NEMARTI_GIVES))
+        if (CLAIM.matcher(msg).find())
         {
-            handleTutorClaim();
+            // The first claim of each set can work mid-wait. It restarts the wait for everything.
+            timer.start(Instant.now());
+            saveClaim();
         }
-        else if (msg.contains("I work with the Ranged Combat tutor")
-              || msg.contains("I work with the Magic tutor"))
+        else if (refusal.find())
         {
-            handleTutorIntro();
-        }
-        else if (msg.contains(COOLDOWN_REJECT))
-        {
-            handleCooldownRejection();
+            int word = NUMBER_WORDS.indexOf(refusal.group(1));
+            if (timer.correct(word >= 0 ? word : Integer.parseInt(refusal.group(1)))) saveClaim();
         }
     }
 
-    private void handleTutorClaim()
+    // Dialogue text can contain <br> where the box wraps, which would split a phrase we match on.
+    private static String normalize(String msg)
     {
-        lastClaimTime = java.util.Optional.of(Instant.now());
-        knownOnCooldown = true;
-        notifiedReady = false;
-        saveLastClaimTime();
-        lastKnownCooldownTime = java.util.Optional.empty();
-        if (configManager != null)
-        {
-            configManager.unsetConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY);
-        }
-    }
-
-    private void handleTutorIntro()
-    {
-        clearStaleClaim();
-        if (lastClaimTime.isEmpty())
-        {
-            lastKnownCooldownTime = java.util.Optional.of(Instant.now());
-            knownOnCooldown = true;
-            configManager.setConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY,
-                String.valueOf(lastKnownCooldownTime.get().toEpochMilli()));
-        }
-    }
-
-    private void handleCooldownRejection()
-    {
-        clearStaleClaim();
-        lastKnownCooldownTime = java.util.Optional.of(Instant.now());
-        knownOnCooldown = true;
-        configManager.setConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY,
-            String.valueOf(lastKnownCooldownTime.get().toEpochMilli()));
-    }
-
-    // If the previous claim has expired, clear it so new tracking can start.
-    private void clearStaleClaim()
-    {
-        if (lastClaimTime.isPresent() && isReady())
-        {
-            lastClaimTime = java.util.Optional.empty();
-            knownOnCooldown = false;
-            lastKnownCooldownTime = java.util.Optional.empty();
-            if (configManager != null)
-            {
-                configManager.unsetConfiguration(CONFIG_GROUP, LAST_CLAIM_KEY);
-                configManager.unsetConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY);
-            }
-        }
+        return msg.replaceAll("<[^>]*>", " ").replace('\u00A0', ' ').replaceAll("\\s+", " ");
     }
 
     @Subscribe
     public void onGameTick(GameTick event)
     {
-        if (config.notifyOnReady() && !notifiedReady && isReady())
+        showPendingNotice();
+        // Only the "?" tooltip uses this, so skip the check once a claim is known.
+        questNeeded = timer.isUnknown() && Quest.MUDFOOTS_BIG_ADVENTURE.getState(client) != QuestState.FINISHED;
+
+        if (timer.takeReadyNotification() && config.notifyOnReady())
         {
-            notifier.notify("Your free runes or arrows are ready to claim!");
-            notifiedReady = true;
+            notifier.notify("Your free items from Captain Harlan are ready to claim!");
         }
 
-        boolean shouldShow = config.showInfoBox() && (!config.showWhenReady() || isReady());
-        if (!shouldShow) removeInfoBox();
+        boolean visible = config.showInfoBox() && (!config.showWhenReady() || timer.isReady());
+        if (!visible) removeInfoBox();
         else if (infoBox == null) addInfoBox();
-
-        // Throttled: clear persisted known-cooldown when it expires
-        long now = System.currentTimeMillis();
-        if (now - lastKnownCooldownExpiryCheck >= KNOWN_COOLDOWN_CHECK_INTERVAL_MS)
-        {
-            lastKnownCooldownExpiryCheck = now;
-            if (lastClaimTime.isEmpty() && lastKnownCooldownTime.isPresent() && !isKnownCooldownActive())
-            {
-                lastKnownCooldownTime = java.util.Optional.empty();
-                knownOnCooldown = false;
-                if (configManager != null)
-                {
-                    configManager.unsetConfiguration(CONFIG_GROUP, LAST_KNOWN_COOLDOWN_KEY);
-                }
-            }
-        }
     }
 
-    @Subscribe
-    public void onConfigChanged(ConfigChanged event)
+    private void addInfoBox()
     {
-        if (CONFIG_GROUP.equals(event.getGroup()))
-        {
-            removeInfoBox();
-        }
+        // The game's own badge (item 22577) has blank pixels on its right, so it sits off-centre in the box.
+        infoBox = new TutorTimerInfoBox(ImageUtil.loadImageResource(TutorTimerPlugin.class, "badge.png"), this);
+        infoBoxManager.addInfoBox(infoBox);
+    }
+
+    private void removeInfoBox()
+    {
+        if (infoBox == null) return;
+        infoBoxManager.removeInfoBox(infoBox);
+        infoBox = null;
     }
 
     // --- InfoBox API ---
 
-    public String getTooltipText()
+    ClaimTimer getTimer()
     {
-        if (lastClaimTime.isEmpty() && !knownOnCooldown)
-            return "Tutor Timer - claim runes or arrows to start tracking";
-        if (lastClaimTime.isEmpty())
-            return "Tutor Timer - on cooldown, but unknown time remaining";
-        if (isReady())
-            return "Tutor Timer - ready to claim!";
-        return "Tutor Timer - " + getTimerText() + " remaining";
+        return timer;
     }
 
-    public String getTimerText()
+    String getTimerText()
     {
-        if (lastClaimTime.isEmpty())
-            return knownOnCooldown ? "< 30m" : "?";
-
-        Duration elapsed = Duration.between(lastClaimTime.get(), Instant.now());
-        Duration remaining = COOLDOWN.minus(elapsed);
-        if (remaining.isNegative() || remaining.isZero()) return "Ready!";
-
-        long minutes = remaining.toMinutes();
-        long seconds = remaining.getSeconds() % 60;
-        return config.showSeconds()
-            ? String.format("%d:%02d", minutes, seconds)
-            : String.format("%dm", minutes);
+        return timer.getText(config.showSeconds());
     }
 
-    public boolean isReady()
+    String getTooltipText()
     {
-        return lastClaimTime.isPresent()
-            && Duration.between(lastClaimTime.get(), Instant.now()).compareTo(COOLDOWN) >= 0;
-    }
-
-    public boolean isUnknown()
-    {
-        return lastClaimTime.isEmpty();
-    }
-
-    private boolean isKnownCooldownActive()
-    {
-        return lastKnownCooldownTime
-            .map(t -> Instant.now().isBefore(t.plus(COOLDOWN)))
-            .orElse(false);
+        if (timer.isUnknown())
+            return questNeeded
+                ? "Complete the quest Mudfoot's Big Adventure to claim free items from Captain Harlan"
+                : "Captain Harlan - Claim free items to start tracking";
+        if (timer.isReady()) return "Captain Harlan - Ready to claim!";
+        return "Captain Harlan - " + getTimerText() + " remaining";
     }
 }
